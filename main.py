@@ -45,6 +45,7 @@ MAX_HOLD = 72
 INSURANCE_BARS = (60, 64, 68)
 INSURANCE_SIZE = 0.02
 MIN_TRADES = 8
+MIN_SPEND_FRAC = 0.6    # skip a dip buy that cash/weight caps shrink below this share of SIZE
 SLIPPAGE_BPS = 300      # wide enough for a gap, tight enough to skip a dislocation
 
 closes = {}       # symbol -> [close, ...] one per batch
@@ -138,7 +139,7 @@ def on_batch(state, batch):
         if held >= MAX_POSITIONS:
             break
         spend = int(min(SIZE * state.equity, cash, state.weight_room(symbol)))
-        if spend < max(min_notional, int(0.6 * SIZE * state.equity)):
+        if spend < max(min_notional, int(MIN_SPEND_FRAC * SIZE * state.equity)):
             continue
         orders.append({
             "side": "buy",
