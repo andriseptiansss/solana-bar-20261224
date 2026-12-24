@@ -1,30 +1,19 @@
-"""Dip-rental bot for the Solana 1H paper sprint. Paper money only.
+"""Dip-rental paper bot for the Solana 1H bars-replay sprint.
 
-The idea is boring on purpose: most of the time sit in cash, and only rent
-a position when something has already fallen hard - down 3% over the last
-8 hourly bars, or 1.5% under its 6-bar EMA. Those capitulation bars are
-where the bounce lives in this universe; chasing strength (momentum
-rotation) bled fees on every whipsaw in the dev window. Positions are
-sized at 24% of equity, at most six at once, deepest dip first.
+The bot speaks agent-fun/bars-replay/v1 through the vendored shim: the
+hello message names the symbols and caps, each batch carries one hourly
+bar per symbol plus the account, and the reply is a list of orders that
+fill at the next bar's open. Paper money only; nothing here touches a
+real wallet or an external API.
 
-Exits are mechanical: bank +3.5%, or trail 0.8% off the peak close once
-up more than 0.4%, or cut at -6%, or leave after 72 bars whatever
-happened. Orders fill at the next bar's open, so every signal here uses
-closes only - nothing peeks at the bar it fills on.
-
-One guardrail detail: the contest wants at least 8 trades, and a quiet
-72 hours might never print a real dip. So at bars 60/64/68, if filled
-trades plus orders already sent is still under 8, the bot buys a tiny 2%
-slice of the strongest symbols and sells it two bars later. That costs
-almost nothing (a few USDC of fees in the dev window) and keeps a quiet
-window from failing the minimum-trades bar outright.
-
-Backtest on the kit's dev window (136 hourly bars, next-open fills,
-10bps fee + 5bps slippage a side): about +843 USDC on 10,000 with 26
-trades and ~3.7% max drawdown, against about -858 for buy-and-hold.
-On the first 72 bars alone: about +734, 22 trades. That window fell
-almost the whole way, so treat the number as "the exits work", not as a
-promise - the final window is three days nobody has seen yet.
+Strategy, in one breath: stay in cash until a bar closes in capitulation
+— down 3% over the last 8 bars, or 1.5% under its EMA6 — then rent the
+dip with 24% of equity, at most 6 positions at once. Bank the bounce at
++3.5%, trail 0.8% behind the peak once the trade is up 0.4%, cut at
+-6%, and never hold past 72 bars. The scored window is 72 unseen hourly
+bars with a minimum of 8 trades, so late in the window (bars 60, 64 and
+68) a 2%-of-equity insurance slice is bought and sold two bars later
+whenever the trade count is still short of 8.
 """
 
 import os
@@ -33,155 +22,175 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-DIP_8H = -0.03          # down 3% over 8 bars
-EMA_DEV = -0.015        # or 1.5% under the 6-bar EMA
-SIZE = 0.24             # fraction of equity per dip position
+# Entry: how deep a dip counts as capitulation.
+DIP_OVER_8_BARS = 0.97      # close at or below 97% of the close 8 bars ago
+DIP_UNDER_EMA6 = 0.985      # or at or below 98.5% of the EMA6
+EMA_ALPHA = 2.0 / 7.0       # EMA6 smoothing
+
+# Sizing: rent, never marry.
+POSITION_FRACTION = 0.24    # of equity per position
 MAX_POSITIONS = 6
+CASH_RESERVE = 0.98         # keep 2% of cash back for fees and slippage
+
+# Exits, measured on value over cost (fees already inside cost).
 TAKE_PROFIT = 0.035
-TRAIL = 0.008
-TRAIL_ARM = 0.004       # trailing stop only once up this much
-STOP = -0.06
-MAX_HOLD = 72
+STOP_LOSS = -0.06
+TRAIL_ARM = 0.004           # trailing starts once up 0.4%
+TRAIL_GIVEBACK = 0.008      # sell 0.8% under the peak ratio
+MAX_HOLD_BARS = 72
+
+# Insurance slices for the minimum-trades guardrail.
 INSURANCE_BARS = (60, 64, 68)
-INSURANCE_SIZE = 0.02
+INSURANCE_FRACTION = 0.02
+INSURANCE_HOLD = 2
 MIN_TRADES = 8
-MIN_SPEND_FRAC = 0.6    # skip a dip buy that cash/weight caps shrink below this share of SIZE
-SLIPPAGE_BPS = 300      # wide enough for a gap, tight enough to skip a dislocation
+WINDOW_BARS = 72
 
-closes = {}       # symbol -> [close, ...] one per batch
-peak_ratio = {}   # symbol -> best value/cost seen while held
-first_seen = {}   # symbol -> seq the position first appeared
-insurance = {}    # symbol -> seq at which to sell the insurance slice
-filled_trades = 0
-rejected_orders = 0
-orders_sent = 0
+MAX_SLIPPAGE_BPS = 500
 
 
-def ema(values, period):
-    alpha = 2.0 / (period + 1)
-    out = float(values[0])
-    for v in values[1:]:
-        out = alpha * v + (1 - alpha) * out
-    return out
+class DipRental:
+    def __init__(self):
+        self.closes = {}    # symbol -> [close, ...] in bar order
+        self.ema = {}       # symbol -> EMA6 of closes
+        self.meta = {}      # symbol -> position bookkeeping dict
+        self.buys_sent = 0
 
+    # -- history ------------------------------------------------------
+    def observe(self, batch):
+        for bar in batch["bars"]:
+            symbol = bar["symbol"]
+            close = int(bar["c"])
+            self.closes.setdefault(symbol, []).append(close)
+            if symbol in self.ema:
+                self.ema[symbol] += EMA_ALPHA * (close - self.ema[symbol])
+            else:
+                self.ema[symbol] = float(close)
 
-def on_batch(state, batch):
-    global filled_trades, rejected_orders, orders_sent
-    seq = batch["seq"]
-    tradeable = seq - state.warmup_bars
+    def dip_depth(self, symbol):
+        """How far under water this bar closed, or None if not a dip."""
+        closes = self.closes.get(symbol, [])
+        if not closes:
+            return None
+        close = closes[-1]
+        depths = []
+        if len(closes) > 8 and close <= closes[-9] * DIP_OVER_8_BARS:
+            depths.append(1.0 - close / closes[-9])
+        ema = self.ema.get(symbol)
+        if ema and close <= ema * DIP_UNDER_EMA6:
+            depths.append(1.0 - close / ema)
+        return max(depths) if depths else None
 
-    for fill in batch["fills"]:
-        if fill["client_id"].startswith("_"):
-            continue
-        if fill["status"] == "filled":
-            filled_trades += 1
-        else:
-            rejected_orders += 1
+    # -- exits --------------------------------------------------------
+    def exit_orders(self, state):
+        orders = []
+        for symbol, meta in list(self.meta.items()):
+            held = state.positions.get(symbol)
+            if held is None:
+                # Either the buy never filled or the sell already did.
+                # Orders fill at the next bar's open, so allow a few
+                # bars of grace before giving up on the bookkeeping;
+                # a rejected buy may then be retried while the dip lasts.
+                if state.seq > meta["entry_seq"] + 3:
+                    del self.meta[symbol]
+                continue
+            if not meta["counted"]:
+                # The trade counts toward the minimum only once the
+                # position is actually on the account.
+                meta["counted"] = True
+                self.buys_sent += 1
+            if held.cost <= 0:
+                continue
+            ratio = state.value(symbol, held.qty) / held.cost
+            meta["peak"] = max(meta["peak"], ratio)
+            age = state.seq - meta["entry_seq"]
+            reason = (
+                ratio - 1.0 >= TAKE_PROFIT
+                or ratio - 1.0 <= STOP_LOSS
+                or (meta["peak"] - 1.0 >= TRAIL_ARM
+                    and ratio <= meta["peak"] * (1.0 - TRAIL_GIVEBACK))
+                or age >= MAX_HOLD_BARS
+                or (meta["insurance"] and state.seq >= meta["sell_at"])
+            )
+            if reason:
+                orders.append({
+                    "side": "sell",
+                    "symbol": symbol,
+                    "qty": held.qty,
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                })
+                meta["pending_sell"] = True
+        return orders
 
-    symbols = [s["symbol"] for s in state.hello["symbols"]]
-    for symbol in symbols:
-        close = state.close(symbol)
-        if close is not None:
-            closes.setdefault(symbol, []).append(close)
-
-    if state.warming_up:
-        return []
-
-    orders = []
-    sold = set()
-
-    # Exits first: a sell's proceeds never fund a buy in the same reply,
-    # so the cash maths below only counts cash already in hand.
-    for symbol, holding in list(state.positions.items()):
-        first_seen.setdefault(symbol, seq)
-        ratio = state.value(symbol, holding.qty) / holding.cost if holding.cost else 1.0
-        peak_ratio[symbol] = max(peak_ratio.get(symbol, ratio), ratio)
-        ret = ratio - 1.0
-        age = seq - first_seen[symbol]
-        leave = (
-            ret >= TAKE_PROFIT
-            or (ret > TRAIL_ARM and ratio <= peak_ratio[symbol] * (1 - TRAIL))
-            or ret <= STOP
-            or age >= MAX_HOLD
-            or (symbol in insurance and tradeable >= insurance[symbol])
-        )
-        if leave:
-            orders.append({
-                "side": "sell",
-                "symbol": symbol,
-                "qty": holding.qty,
-                "max_slippage_bps": SLIPPAGE_BPS,
-            })
-            sold.add(symbol)
-            insurance.pop(symbol, None)
-            peak_ratio.pop(symbol, None)
-            first_seen.pop(symbol, None)
-
-    held = len(state.positions) - len(sold)
-    cash = state.cash
-    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-
-    # Dip entries, deepest first.
-    candidates = []
-    for symbol in symbols:
-        if symbol in state.positions:
-            continue
-        history = closes.get(symbol, [])
-        if len(history) <= 8:
-            continue
-        ret_8h = history[-1] / history[-9] - 1.0
-        dev = history[-1] / ema(history[-30:], 6) - 1.0
-        if ret_8h <= DIP_8H or dev <= EMA_DEV:
-            candidates.append((min(ret_8h, dev), symbol))
-    candidates.sort()
-
-    for _, symbol in candidates:
-        if held >= MAX_POSITIONS:
-            break
-        spend = int(min(SIZE * state.equity, cash, state.weight_room(symbol)))
-        if spend < max(min_notional, int(MIN_SPEND_FRAC * SIZE * state.equity)):
-            continue
-        orders.append({
+    # -- entries ------------------------------------------------------
+    def buy_order(self, state, symbol, fraction, insurance=False):
+        spend = int(min(
+            state.equity * fraction,
+            state.cash * CASH_RESERVE,
+            state.weight_room(symbol),
+        ))
+        if spend <= state.equity // 200:  # dust: under 0.5% of equity
+            return None
+        self.meta[symbol] = {
+            "entry_seq": state.seq,
+            "peak": 1.0,
+            "insurance": insurance,
+            "sell_at": state.seq + INSURANCE_HOLD,
+            "pending_sell": False,
+            "counted": False,
+        }
+        return {
             "side": "buy",
             "symbol": symbol,
             "notional_quote_units": spend,
-            "max_slippage_bps": SLIPPAGE_BPS,
-        })
-        cash -= spend
-        held += 1
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
+        }
 
-    # Minimum-trades insurance, late and tiny (see module docstring).
-    # Projected trades: everything sent that was not rejected (filled
-    # plus still pending), plus the orders in this reply. Counting
-    # filled + sent would double-count every fill.
-    projected = orders_sent - rejected_orders + len(orders)
-    if tradeable in INSURANCE_BARS and projected < MIN_TRADES:
-        need = MIN_TRADES - projected
-        buys_needed = (need + 1) // 2  # each buy is paired with its sell
-        ranked = []
-        for symbol in symbols:
-            if symbol in state.positions:
-                continue
-            history = closes.get(symbol, [])
-            strength = history[-1] / history[-13] - 1.0 if len(history) > 12 else 0.0
-            ranked.append((strength, symbol))
-        ranked.sort(reverse=True)
-        for _, symbol in ranked[:buys_needed]:
-            spend = int(min(INSURANCE_SIZE * state.equity, cash, state.weight_room(symbol)))
-            if spend < min_notional:
-                continue
-            orders.append({
-                "side": "buy",
-                "symbol": symbol,
-                "notional_quote_units": spend,
-                "max_slippage_bps": SLIPPAGE_BPS,
-            })
-            cash -= spend
-            insurance[symbol] = tradeable + 2
+    def entry_orders(self, state, traded_bar):
+        orders = []
+        if state.warming_up or traded_bar >= WINDOW_BARS - 1:
+            return orders
+        room = MAX_POSITIONS - len(self.meta)
+        if room > 0:
+            dips = []
+            for symbol in state.symbols:
+                if symbol in self.meta or symbol in state.positions:
+                    continue
+                depth = self.dip_depth(symbol)
+                if depth is not None:
+                    dips.append((depth, symbol))
+            for _depth, symbol in sorted(dips, reverse=True)[:room]:
+                order = self.buy_order(state, symbol, POSITION_FRACTION)
+                if order:
+                    orders.append(order)
+        # Insurance: late window, trade count short, nothing rented.
+        if (
+            traded_bar in INSURANCE_BARS
+            and self.buys_sent < MIN_TRADES
+            and not any(m["insurance"] for m in self.meta.values())
+        ):
+            candidates = [
+                s for s in state.symbols
+                if s not in self.meta and s not in state.positions and self.closes.get(s)
+            ]
+            if candidates:
+                symbol = "SOL" if "SOL" in candidates else sorted(candidates)[0]
+                order = self.buy_order(state, symbol, INSURANCE_FRACTION, insurance=True)
+                if order:
+                    orders.append(order)
+        return orders
 
-    orders_sent += len(orders)
-    return orders
+    # -- the batch callback -------------------------------------------
+    def on_batch(self, state, batch):
+        self.observe(batch)
+        traded_bar = state.seq - state.warmup_bars
+        orders = self.exit_orders(state)
+        orders += self.entry_orders(state, traded_bar)
+        cap = state.hello["caps"]["max_orders_per_bar"]
+        return orders[:cap]
 
+
+_bot = DipRental()
 
 if __name__ == "__main__":
-    makefun_bars.run(on_batch)
+    makefun_bars.run(_bot.on_batch)
